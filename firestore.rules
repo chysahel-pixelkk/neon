@@ -1,0 +1,81 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isAdmin() {
+      return signedIn() && request.auth.token.email == 'chysahel@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+    function exam(id) { return get(/databases/$(database)/documents/exams/$(id)).data; }
+    function attempt(id) { return get(/databases/$(database)/documents/attempts/$(id)).data; }
+    function mine(id) { return signedIn() && attempt(id).uid == request.auth.uid; }
+    function grace(e) { return duration.value(e.grace, 'm'); }
+    function released(e) { return request.time > e.end + grace(e); }
+    // উত্তর লেখার শেষ সময়: শুরু + duration, আর window শেষ, দুটোর যেটা আগে
+    function inTime(a, e) {
+      return request.time <= a.startedAt + duration.value(e.duration, 'm') && request.time <= e.end;
+    }
+    function inUploadTime(a, e) {
+      return request.time <= a.startedAt + duration.value(e.duration, 'm') + grace(e)
+        && request.time <= e.end + grace(e);
+    }
+
+    match /subjects/{id} { allow read, write: if isAdmin(); }
+    match /bank/{id} { allow read, write: if isAdmin(); }
+
+    match /exams/{id} {
+      allow read: if isAdmin() || (signedIn() && resource.data.published == true);
+      allow write: if isAdmin();
+      match /questions/{q} {
+        allow read: if isAdmin() || (signedIn() && request.time >= exam(id).start && exam(id).published == true);
+        allow write: if isAdmin();
+      }
+      match /keys/{q} {
+        allow read: if isAdmin() || (signedIn() && released(exam(id)));
+        allow write: if isAdmin();
+      }
+    }
+
+    match /attempts/{aid} {
+      allow get: if isAdmin() || (signedIn() && aid.matches('.*_' + request.auth.uid));
+      allow list: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if signedIn()
+        && aid == request.resource.data.examId + '_' + request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.startedAt == request.time
+        && request.resource.data.submitted == false
+        && request.resource.data.name is string && request.resource.data.name.size() <= 60
+        && exam(request.resource.data.examId).published == true
+        && request.time >= exam(request.resource.data.examId).start
+        && request.time <= exam(request.resource.data.examId).end;
+      allow update: if signedIn() && resource.data.uid == request.auth.uid
+        && resource.data.submitted == false
+        && request.resource.data.submitted == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['submitted', 'submittedAt']);
+      allow delete: if isAdmin();
+
+      match /answers/{q} {
+        allow read: if isAdmin() || mine(aid);
+        allow write: if mine(aid) && attempt(aid).submitted == false
+          && request.resource.data.keys().hasOnly(['choice', 'text', 'photoCount'])
+          && request.resource.data.text.size() <= 20000
+          && (inTime(attempt(aid), exam(attempt(aid).examId))
+              // বাড়তি সময়ে শুধু ছবির সংখ্যা বদলানো যাবে
+              || (inUploadTime(attempt(aid), exam(attempt(aid).examId))
+                  && (resource == null
+                      ? request.resource.data.text == '' && request.resource.data.choice == null
+                      : request.resource.data.diff(resource.data).affectedKeys().hasOnly(['photoCount']))));
+      }
+      match /photos/{p} {
+        allow read: if isAdmin() || mine(aid);
+        allow create, delete: if mine(aid) && attempt(aid).submitted == false
+          && inUploadTime(attempt(aid), exam(attempt(aid).examId))
+          && (request.method == 'delete' || request.resource.data.data.size() < 900000);
+      }
+      match /grades/{q} {
+        allow read: if isAdmin() || (mine(aid) && released(exam(attempt(aid).examId)));
+        allow write: if isAdmin();
+      }
+    }
+  }
+}
